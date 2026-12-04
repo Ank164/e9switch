@@ -1,0 +1,28 @@
+[package]
+name = "e9switch"
+version = "0.1.0"
+edition = "2021"
+description = "Per-game profile switcher for the Solakaka E9 Pro mouse"
+
+[dependencies]
+eframe = "0.31"
+
+[profile.release]
+opt-level = "s"
+lto = true
+
+[lib]
+name = "e9switch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "e9switch"
+path = "src/main.rs"
+
+[[bin]]
+name = "e9switch-bg"
+path = "src/bin/e9switch-bg.rs"
+
+[[bin]]
+name = "e9switch-gui"
+path = "src/bin/gui.rs"

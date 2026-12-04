@@ -1,0 +1,4 @@
+/target
+/tools/hidlog/target
+# Machine-specific build settings (e.g. a short target-dir).
+/.cargo/
