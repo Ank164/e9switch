@@ -9,6 +9,7 @@ autobins = false
 [dependencies]
 eframe = "0.31"
 tray-icon = "0.19"
+png = "0.17"
 
 [build-dependencies]
 embed-resource = "2.5"

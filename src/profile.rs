@@ -134,7 +134,15 @@ pub fn binding_name(code: u32) -> Option<String> {
             }
             Some(s + &key)
         }
-        0x90 => Some(format!("Macro slot {} (loop mode {})", (code >> 8) & 0xF, (code >> 12) & 0xF)),
+        0x90 => {
+            let how = match (code >> 12) & 0xF {
+                1 => "repeat while held".to_string(),
+                2 => format!("play {} time(s)", code & 0xFF),
+                4 => "repeat until pressed again".to_string(),
+                m => format!("mode {m}"),
+            };
+            Some(format!("Macro {}, {how}", (code >> 8) & 0xF))
+        }
         _ => None,
     }
 }

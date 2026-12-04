@@ -30,6 +30,44 @@ const LIGHTING_MODES: [&str; 11] = [
     "Blue Full (experimental)",
 ];
 const POLLING: [u16; 4] = [125, 250, 500, 1000];
+
+/// The vendor app's mouse photos (numbers printed on them). Loaded from the
+/// installed E9PRO app at runtime; not shipped with E9Switch.
+const MOUSE_IMAGES: [&str; 2] = [
+    r"C:\Program Files\E9PRO Mouse\skins\mouse\mouse_nr.png",
+    r"C:\Program Files\E9PRO Mouse\skins\mouse\mouse_nr2.png",
+];
+/// Button dot centres in image pixels: (image index, x, y), by button number.
+const DOTS: [(usize, f32, f32); NUM_BUTTONS] = [
+    (0, 108.0, 230.0),
+    (0, 160.0, 187.0),
+    (0, 229.0, 162.0),
+    (0, 313.0, 137.0),
+    (0, 128.0, 143.0),
+    (0, 202.0, 116.0),
+    (0, 287.0, 97.0),
+    (0, 117.0, 77.0),
+    (0, 201.0, 52.0),
+    (0, 261.0, 41.0),
+    (1, 433.0, 110.0),
+    (1, 376.0, 105.0),
+    (1, 519.0, 96.0),
+    (1, 543.0, 229.0),
+    (1, 535.0, 145.0),
+    (1, 565.0, 173.0),
+    (1, 484.0, 129.0),
+];
+
+/// Human description of a binding, for tooltips.
+fn binding_text(code: u32) -> String {
+    match kind_of(code) {
+        Kind::Mouse => MOUSE_BUTTONS.iter().find(|(c, _)| *c == code).map(|(_, n)| n.to_string()).unwrap_or_default(),
+        Kind::Dpi => if code == 0x400200 { "DPI up".into() } else { "DPI down".into() },
+        Kind::Macro => format!("Macro {}", (code >> 8) & 0xF),
+        Kind::Key => e9switch::profile::binding_name(code).unwrap_or_default(),
+        Kind::Other => format!("code {code:06X}"),
+    }
+}
 const MOUSE_BUTTONS: [(u32, &str); 7] = [
     (0x100100, "Left click"),
     (0x100200, "Right click"),
@@ -291,6 +329,16 @@ struct Gui {
     recorder: Option<win::Recorder>,
     quit: Arc<AtomicBool>,
     _tray: Option<tray_icon::TrayIcon>,
+
+    /// Game icons by exe path (None = no icon in that exe).
+    icons: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// The two mouse photos, once loaded (None if the E9PRO app isn't installed).
+    mouse_pics: Option<Vec<Option<egui::TextureHandle>>>,
+    show_big_mouse: bool,
+    highlight_button: Option<usize>,
+    /// Macro recorder: keep real timing, or use `fixed_delay` for every step.
+    record_delays: bool,
+    fixed_delay: u16,
 }
 
 impl Gui {
@@ -306,6 +354,12 @@ impl Gui {
             recorder: None,
             quit,
             _tray: tray,
+            icons: Default::default(),
+            mouse_pics: None,
+            show_big_mouse: false,
+            highlight_button: None,
+            record_delays: true,
+            fixed_delay: 20,
             profiles: vec![],
             sel: 0,
             edit: Profile::default(),
@@ -454,6 +508,70 @@ impl Gui {
         self.message = format!("Deleted '{name}'.");
     }
 
+    /// Texture for a game's exe icon (cached; None for bare names or no icon).
+    fn exe_icon(&mut self, ctx: &egui::Context, exe: &str) -> Option<egui::TextureHandle> {
+        if !exe.contains(['\\', '/']) {
+            return None;
+        }
+        self.icons
+            .entry(exe.to_string())
+            .or_insert_with(|| {
+                win::exe_icon_rgba(exe).map(|(px, w, h)| {
+                    ctx.load_texture(format!("icon:{exe}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), Default::default())
+                })
+            })
+            .clone()
+    }
+
+    /// The vendor's mouse photos, loaded on first use.
+    fn mouse_pics(&mut self, ctx: &egui::Context) -> Vec<Option<egui::TextureHandle>> {
+        self.mouse_pics
+            .get_or_insert_with(|| {
+                MOUSE_IMAGES
+                    .iter()
+                    .map(|p| {
+                        win::load_png(p).map(|(px, w, h)| {
+                            ctx.load_texture(p.to_string(), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), Default::default())
+                        })
+                    })
+                    .collect()
+            })
+            .clone()
+    }
+
+    /// Draw one mouse photo at `width`; hovering a number shows its binding,
+    /// clicking one returns that button.
+    fn mouse_picture(&self, ui: &mut egui::Ui, tex: &egui::TextureHandle, img: usize, width: f32) -> (egui::Response, Option<usize>) {
+        let size = tex.size_vec2();
+        let scale = width / size.x;
+        let resp = ui.add(egui::Image::new(tex).fit_to_exact_size(size * scale).sense(egui::Sense::click()));
+        let rect = resp.rect;
+        let mut clicked = None;
+        let pointer = resp.hover_pos();
+        let painter = ui.painter_at(rect);
+        for (b, &(im, x, y)) in DOTS.iter().enumerate() {
+            if im != img {
+                continue;
+            }
+            let c = rect.min + egui::vec2(x, y) * scale;
+            let r = 14.0 * scale.max(0.5);
+            let hovered = pointer.is_some_and(|p| p.distance(c) <= r * 1.3);
+            if hovered || self.highlight_button == Some(b) {
+                painter.circle_stroke(c, r * 1.25, egui::Stroke::new(2.5_f32, Color32::from_rgb(80, 200, 255)));
+            }
+            if hovered {
+                egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), egui::Id::new(("dot", img, b)), |ui| {
+                    ui.label(RichText::new(format!("Button {b}")).strong());
+                    ui.label(binding_text(self.edit.buttons[b]));
+                });
+                if resp.clicked() {
+                    clicked = Some(b);
+                }
+            }
+        }
+        (resp, clicked)
+    }
+
     fn poll_status(&mut self) {
         if self.status_checked.elapsed() > Duration::from_millis(700) {
             self.switcher_running = app::is_running();
@@ -470,7 +588,7 @@ impl Gui {
             ui.heading("E9 Pro profiles");
             ui.separator();
             if self.switcher_running {
-                ui.label(RichText::new("● Auto-switching ON").color(Color32::from_rgb(80, 200, 120)));
+                ui.label(RichText::new("Auto-switching ON").color(Color32::from_rgb(80, 200, 120)));
                 if let Some(a) = &self.active {
                     ui.label(format!("Mouse is using: {a}"));
                 }
@@ -478,7 +596,7 @@ impl Gui {
                     app::request_stop();
                 }
             } else {
-                ui.label(RichText::new("● Auto-switching OFF").color(Color32::from_rgb(230, 90, 90)));
+                ui.label(RichText::new("Auto-switching OFF").color(Color32::from_rgb(230, 90, 90)));
                 if ui.button("Turn on").clicked() {
                     start_switcher();
                 }
@@ -516,19 +634,39 @@ impl Gui {
         ui.heading("Profiles");
         ui.add_space(4.0);
         let mut clicked = None;
+        // Icons of each profile's first linked game (loaded once per path).
+        let icons: Vec<Option<egui::TextureHandle>> =
+            self.profiles.iter().map(|p| p.exes.first().cloned()).collect::<Vec<_>>().into_iter().map(|e| e.and_then(|e| self.exe_icon(ui.ctx(), &e))).collect();
         egui::ScrollArea::vertical().max_height(ui.available_height() - 120.0).show(ui, |ui| {
             for (i, p) in self.profiles.iter().enumerate() {
                 let mut label = p.name.clone();
                 if p.name.eq_ignore_ascii_case(&self.settings.default_profile) {
-                    label.push_str("   (default)");
+                    label.push_str("  (default)");
                 }
-                if self.active.as_deref() == Some(p.name.as_str()) {
-                    label = format!("▶ {label}");
-                }
-                let sub = if p.exes.is_empty() { String::new() } else { format!("\n    {}", p.exes.join(", ")) };
-                if ui.selectable_label(i == self.sel, format!("{label}{sub}")).clicked() {
-                    clicked = Some(i);
-                }
+                ui.horizontal(|ui| {
+                    ui.add_space(2.0);
+                    match &icons[i] {
+                        Some(t) => {
+                            ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(20.0, 20.0)));
+                        }
+                        None => {
+                            ui.add_space(24.0);
+                        }
+                    }
+                    let active = self.active.as_deref() == Some(p.name.as_str());
+                    let text = if active {
+                        RichText::new(format!("{label}   ▶")).strong().color(Color32::from_rgb(80, 200, 120))
+                    } else {
+                        RichText::new(label)
+                    };
+                    ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                        let r = ui.selectable_label(i == self.sel, text);
+                        let r = if active { r.on_hover_text("On the mouse right now") } else { r };
+                        if r.clicked() {
+                            clicked = Some(i);
+                        }
+                    });
+                });
             }
         });
         if let Some(i) = clicked {
@@ -629,15 +767,66 @@ impl Gui {
     }
 
     fn buttons_tab(&mut self, ui: &mut egui::Ui) {
-        ui.label("Button numbers match the numbered dots on the mouse picture in the E9PRO app.");
-        ui.add_space(6.0);
+        let pics = self.mouse_pics(ui.ctx());
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(ui.available_width() - if pics.iter().any(|p| p.is_some()) { 300.0 } else { 0.0 });
+                self.button_grid(ui);
+            });
+            if pics.iter().any(|p| p.is_some()) {
+                ui.separator();
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Hover a number to see the button, click to find it in the list.").weak().small());
+                    for (img, tex) in pics.iter().enumerate() {
+                        if let Some(t) = tex {
+                            let (resp, clicked) = self.mouse_picture(ui, t, img, 280.0);
+                            if let Some(b) = clicked {
+                                self.highlight_button = Some(b);
+                            } else if resp.clicked() {
+                                self.show_big_mouse = true;
+                            }
+                        }
+                    }
+                    if ui.button("Show larger").clicked() {
+                        self.show_big_mouse = true;
+                    }
+                });
+            }
+        });
+        if self.show_big_mouse {
+            let mut open = true;
+            egui::Window::new("E9 Pro buttons").open(&mut open).resizable(false).collapsible(false).show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    for (img, tex) in pics.iter().enumerate() {
+                        if let Some(t) = tex {
+                            if let (_, Some(b)) = self.mouse_picture(ui, t, img, 560.0) {
+                                self.highlight_button = Some(b);
+                            }
+                        }
+                    }
+                });
+            });
+            self.show_big_mouse = open;
+        }
+    }
+
+    fn button_grid(&mut self, ui: &mut egui::Ui) {
         let macro_slots: Vec<u8> = self.edit.macros.keys().copied().collect();
         let mut new_macro_slot: Option<u8> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let highlight = self.highlight_button;
+        egui::ScrollArea::vertical().id_salt("button_scroll").show(ui, |ui| {
             egui::Grid::new("buttons").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
                 for i in 0..NUM_BUTTONS {
                     let code = &mut self.edit.buttons[i];
-                    ui.label(RichText::new(format!("Button {i}")).strong());
+                    let label = RichText::new(format!("Button {i}")).strong();
+                    let r = if highlight == Some(i) {
+                        ui.label(label.color(Color32::from_rgb(80, 200, 255)).background_color(Color32::from_rgb(20, 60, 90)))
+                    } else {
+                        ui.label(label)
+                    };
+                    if highlight == Some(i) {
+                        r.scroll_to_me(Some(egui::Align::Center));
+                    }
                     let mut kind = kind_of(*code);
                     let before = kind;
                     egui::ComboBox::from_id_salt(("kind", i)).width(120.0).selected_text(kind_label(kind)).show_ui(ui, |ui| {
@@ -655,7 +844,8 @@ impl Gui {
                                 if macro_slots.is_empty() {
                                     new_macro_slot = Some(slot);
                                 }
-                                0x901000 | (slot as u32) << 8
+                                // Default: play once (mode 2, count 1).
+                                0x902001 | (slot as u32) << 8
                             }
                             Kind::Other => *code,
                         };
@@ -694,7 +884,7 @@ impl Gui {
                                     ui.selectable_value(&mut slot, *s, format!("Macro {s}"));
                                 }
                             });
-                            *code = 0x900000 | loop_bits | (slot as u32) << 8;
+                            *code = 0x900000 | loop_bits | (slot as u32) << 8 | (*code & 0xFF);
                             ui.label(RichText::new("(edit it on the Macros tab)").weak());
                         }
                         Kind::Other => {
@@ -761,32 +951,64 @@ impl Gui {
         let used_by: Vec<usize> = (0..NUM_BUTTONS)
             .filter(|&i| self.edit.buttons[i] >> 16 == 0x90 && ((self.edit.buttons[i] >> 8) & 0xF) as u8 == self.macro_sel)
             .collect();
-        let Some(m) = self.edit.macros.get_mut(&self.macro_sel) else {
+        if !self.edit.macros.contains_key(&self.macro_sel) {
             ui.label("No macros yet. Click “New macro”, then set a button to Macro on the Buttons tab.");
             return;
-        };
+        }
         if used_by.is_empty() {
             ui.label(RichText::new("No button plays this macro yet: set one to “Macro” on the Buttons tab.").color(Color32::from_rgb(230, 180, 80)));
         } else {
             ui.label(format!("Played by button {}", used_by.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ")));
+            // Repeat mode lives in the binding code of each button that plays
+            // this macro: 90 [mode<<4 | slot] [count].
+            let code = self.edit.buttons[used_by[0]];
+            let mut mode = ((code >> 12) & 0xF) as u8;
+            let mut count = (code & 0xFF) as u8;
+            let before = (mode, count);
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("When the button is pressed:").strong());
+                ui.radio_value(&mut mode, 2, "Play");
+                ui.add_enabled(mode == 2, egui::DragValue::new(&mut count).range(1..=255).suffix(" time(s)"));
+                ui.radio_value(&mut mode, 1, "Repeat while held");
+                ui.radio_value(&mut mode, 4, "Repeat until pressed again");
+            });
+            if (mode, count) != before {
+                let count = if mode == 2 { count.max(1) } else { 0 };
+                for &b in &used_by {
+                    let slot = (self.edit.buttons[b] >> 8) & 0xF;
+                    self.edit.buttons[b] = 0x900000 | (mode as u32) << 12 | slot << 8 | count as u32;
+                }
+            }
         }
         ui.add_space(6.0);
+        let m = self.edit.macros.get_mut(&self.macro_sel).unwrap();
         ui.horizontal(|ui| match &self.recorder {
             None => {
                 if ui
-                    .add(egui::Button::new(RichText::new("⏺  Record keystrokes").size(15.0)).min_size(egui::vec2(190.0, 30.0)))
-                    .on_hover_text("Replaces this macro with the keys you type, including the timing between them.")
+                    .add(egui::Button::new(RichText::new("Record keystrokes").size(15.0)).min_size(egui::vec2(190.0, 30.0)))
+                    .on_hover_text("Replaces this macro with the keys you type.")
                     .clicked()
                 {
                     self.recorder = Some(win::Recorder::start());
                 }
+                ui.checkbox(&mut self.record_delays, "Record the delays between keys");
+                ui.add_enabled_ui(!self.record_delays, |ui| {
+                    ui.label("otherwise wait");
+                    ui.add(egui::DragValue::new(&mut self.fixed_delay).range(0..=4095).suffix(" ms"));
+                });
             }
             Some(rec) => {
-                ui.label(RichText::new(format!("●  Recording… type your keys now ({} so far)", rec.count())).color(Color32::from_rgb(235, 80, 80)).size(15.0));
+                ui.label(RichText::new(format!("RECORDING… type your keys now ({} so far)", rec.count())).color(Color32::from_rgb(235, 80, 80)).size(15.0));
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
-                if ui.add(egui::Button::new(RichText::new("⏹  Stop").size(15.0)).min_size(egui::vec2(90.0, 30.0))).clicked() {
+                if ui.add(egui::Button::new(RichText::new("Stop recording").size(15.0)).min_size(egui::vec2(90.0, 30.0))).clicked() {
                     let keys = self.recorder.take().unwrap().stop();
                     m.events = recorded_to_events(&keys);
+                    if !self.record_delays {
+                        for e in &mut m.events {
+                            e.delay_ms = self.fixed_delay;
+                        }
+                    }
                 }
             }
         });

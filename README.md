@@ -27,8 +27,11 @@ Open **E9Switch** from the Start menu or the desktop. The window has:
   only, from older versions, still match in any folder.)
 - **Buttons**: what each of the 17 buttons does (key with modifiers, mouse
   button, DPI up/down, macro, or a raw vendor code).
-- **Macros**: **Record keystrokes** (captures keys and timing), or edit the
-  steps by hand (press/release, key, delay).
+- **Macros**: **Record keystrokes** (with real timing or a fixed delay), or
+  edit the steps by hand (press/release, key, delay). Choose what the button
+  does: play N times, repeat while held, or repeat until pressed again.
+- **Buttons** also shows the E9 Pro photos from the installed E9PRO app with
+  the numbered buttons (hover for the binding, click to find it in the list).
 - **DPI**, **Lighting** (the mouse's built-in effects; it has no custom
   colors), **Sensor & power**.
 - Top bar: auto-switching on/off, **Start with Windows**, **Only while the
@@ -92,7 +95,8 @@ up 1 0
 Button codes are 3 bytes: `70 MM KK` = keyboard key `KK` (HID usage) with
 modifier bits `MM` (1 Ctrl, 2 Shift, 4 Alt, 8 Win); `10 xx 00` = mouse button
 (`01` left, `02` right, `04` middle, `08` back, `10` forward, `20`/`40` wheel);
-`40 02 00` / `40 03 00` = DPI+/DPI-; `90 LS 00` = macro slot `S`, loop mode `L`.
+`40 02 00` / `40 03 00` = DPI+/DPI-; `90 MS NN` = macro slot `S` with
+repeat mode `M`: 1 = while held, 2 = `NN` times, 4 = until pressed again.
 
 Macro keys: letter/number/F-key names, `Space`, `Enter`, `LCtrl`, `LShift`,
 `LAlt`, `LWin`, `MouseLeft`, `MouseRight`, ..., or `0xNN` (HID usage).

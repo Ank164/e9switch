@@ -898,6 +898,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "embed-resource",
+ "png 0.17.16",
  "tray-icon",
 ]
 

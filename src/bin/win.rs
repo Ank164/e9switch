@@ -146,6 +146,130 @@ pub fn icon_rgba(want: u32) -> (Vec<u8>, u32, u32) {
     (out, size, size)
 }
 
+// ---------- program icons ----------
+
+#[repr(C)]
+struct IconInfo {
+    is_icon: i32,
+    x: u32,
+    y: u32,
+    mask: Handle,
+    color: Handle,
+}
+
+#[repr(C)]
+struct BitmapInfoHeader {
+    size: u32,
+    width: i32,
+    height: i32,
+    planes: u16,
+    bit_count: u16,
+    compression: u32,
+    size_image: u32,
+    xppm: i32,
+    yppm: i32,
+    clr_used: u32,
+    clr_important: u32,
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ExtractIconExW(file: *const u16, index: i32, large: *mut Handle, small: *mut Handle, n: u32) -> u32;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetIconInfo(icon: Handle, info: *mut IconInfo) -> i32;
+    fn DestroyIcon(icon: Handle) -> i32;
+    fn GetDC(h: Handle) -> Handle;
+    fn ReleaseDC(h: Handle, dc: Handle) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn GetDIBits(dc: Handle, bmp: Handle, start: u32, lines: u32, bits: *mut c_void, info: *mut BitmapInfoHeader, usage: u32) -> i32;
+    fn DeleteObject(h: Handle) -> i32;
+}
+
+fn bitmap_bgra(dc: Handle, bmp: Handle, w: u32, h: u32) -> Option<Vec<u8>> {
+    let mut bi = BitmapInfoHeader {
+        size: 40,
+        width: w as i32,
+        height: -(h as i32), // top-down
+        planes: 1,
+        bit_count: 32,
+        compression: 0,
+        size_image: 0,
+        xppm: 0,
+        yppm: 0,
+        clr_used: 0,
+        clr_important: 0,
+    };
+    // Room for the header's trailing color table, just in case.
+    let mut px = vec![0u8; (w * h * 4) as usize];
+    let lines = unsafe { GetDIBits(dc, bmp, 0, h, px.as_mut_ptr() as _, &mut bi, 0) };
+    (lines > 0).then_some(px)
+}
+
+/// The icon embedded in an .exe, as RGBA (32x32). None if it has none.
+pub fn exe_icon_rgba(path: &str) -> Option<(Vec<u8>, u32, u32)> {
+    let w = wide(path);
+    let mut large: Handle = std::ptr::null_mut();
+    let n = unsafe { ExtractIconExW(w.as_ptr(), 0, &mut large, std::ptr::null_mut(), 1) };
+    if n == 0 || large.is_null() {
+        return None;
+    }
+    let mut info: IconInfo = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetIconInfo(large, &mut info) } != 0;
+    let mut result = None;
+    if ok && !info.color.is_null() {
+        let dc = unsafe { GetDC(std::ptr::null_mut()) };
+        let (iw, ih) = (32u32, 32u32);
+        if let Some(mut px) = bitmap_bgra(dc, info.color, iw, ih) {
+            let has_alpha = px.chunks(4).any(|p| p[3] != 0);
+            let mask = if has_alpha { None } else { bitmap_bgra(dc, info.mask, iw, ih) };
+            for (i, p) in px.chunks_mut(4).enumerate() {
+                p.swap(0, 2); // BGRA -> RGBA
+                if let Some(m) = &mask {
+                    // Old-style icon: opaque wherever the AND mask is black.
+                    p[3] = if m[i * 4] == 0 { 255 } else { 0 };
+                }
+            }
+            result = Some((px, iw, ih));
+        }
+        unsafe { ReleaseDC(std::ptr::null_mut(), dc) };
+    }
+    unsafe {
+        if !info.color.is_null() {
+            DeleteObject(info.color);
+        }
+        if !info.mask.is_null() {
+            DeleteObject(info.mask);
+        }
+        DestroyIcon(large);
+    }
+    result
+}
+
+/// Decode a PNG file to RGBA.
+pub fn load_png(path: &str) -> Option<(Vec<u8>, u32, u32)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut dec = png::Decoder::new(std::io::BufReader::new(file));
+    dec.set_transformations(png::Transformations::normalize_to_color8() | png::Transformations::ALPHA);
+    let mut reader = dec.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(info.buffer_size());
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => buf,
+        png::ColorType::GrayscaleAlpha => buf.chunks(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect(),
+        png::ColorType::Rgb => buf.chunks(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+        png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        _ => return None,
+    };
+    Some((rgba, info.width, info.height))
+}
+
 // ---------- macro recorder ----------
 
 /// (virtual key, released?, time in ms)
