@@ -165,16 +165,110 @@ impl NoWindow for std::process::Command {
     }
 }
 
-/// Turn recorded key presses into macro steps; each step waits until the
-/// next key event (capped at the mouse's 4095 ms limit).
-fn recorded_to_events(keys: &[win::KeyEvent]) -> Vec<MacroEvent> {
-    let mut out = Vec::new();
-    for (i, &(vk, up, t)) in keys.iter().enumerate() {
-        let Some((kind, code)) = e9switch::psf::vk_to_event(vk, 0) else { continue };
-        let delay = keys.get(i + 1).map(|n| n.2.wrapping_sub(t).min(4095)).unwrap_or(0) as u16;
-        out.push(MacroEvent { release: up, kind, code, delay_ms: delay });
+/// A macro recording in progress: keys pressed while this window is in front.
+struct Recording {
+    /// (kind, code, released?, when)
+    steps: Vec<(u8, u8, bool, Instant)>,
+    mods: egui::Modifiers,
+}
+
+impl Recording {
+    fn new() -> Self {
+        Recording { steps: Vec::new(), mods: egui::Modifiers::default() }
     }
-    out
+
+    /// Take this frame's keyboard input (so buttons don't react to it) and
+    /// record it.
+    fn capture(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        ctx.input_mut(|i| {
+            let mods = i.modifiers;
+            // Modifier presses go before this frame's keys, releases after.
+            let pairs = [(mods.ctrl, self.mods.ctrl, 0x01u8), (mods.shift, self.mods.shift, 0x02), (mods.alt, self.mods.alt, 0x04)];
+            for &(on, was, bit) in &pairs {
+                if on && !was {
+                    self.steps.push((2, bit, false, now));
+                }
+            }
+            let mut keys = Vec::new();
+            i.events.retain(|e| match e {
+                egui::Event::Key { key, physical_key, pressed, repeat, .. } => {
+                    if !repeat {
+                        if let Some(code) = egui_key_hid(physical_key.unwrap_or(*key)) {
+                            keys.push((3u8, code, !pressed, now));
+                        }
+                    }
+                    false
+                }
+                egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_) => false,
+                _ => true,
+            });
+            self.steps.extend(keys);
+            for &(on, was, bit) in &pairs {
+                if !on && was {
+                    self.steps.push((2, bit, true, now));
+                }
+            }
+            self.mods = mods;
+        });
+    }
+
+    /// Macro steps; each waits until the next key event (max 4095 ms).
+    fn into_events(self) -> Vec<MacroEvent> {
+        let s = &self.steps;
+        (0..s.len())
+            .map(|i| {
+                let delay = s.get(i + 1).map(|n| n.3.duration_since(s[i].3).as_millis().min(4095)).unwrap_or(0) as u16;
+                MacroEvent { kind: s[i].0, code: s[i].1, release: s[i].2, delay_ms: delay }
+            })
+            .collect()
+    }
+}
+
+/// egui key -> HID keyboard usage.
+fn egui_key_hid(k: egui::Key) -> Option<u8> {
+    use egui::Key::*;
+    let letters = [A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z];
+    if let Some(i) = letters.iter().position(|&l| l == k) {
+        return Some(0x04 + i as u8);
+    }
+    let digits = [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9, Num0];
+    if let Some(i) = digits.iter().position(|&d| d == k) {
+        return Some(0x1E + i as u8);
+    }
+    let fkeys = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+    if let Some(i) = fkeys.iter().position(|&f| f == k) {
+        return Some(0x3A + i as u8);
+    }
+    Some(match k {
+        Enter => 0x28,
+        Escape => 0x29,
+        Backspace => 0x2A,
+        Tab => 0x2B,
+        Space => 0x2C,
+        Minus => 0x2D,
+        Equals | Plus => 0x2E,
+        OpenBracket => 0x2F,
+        CloseBracket => 0x30,
+        Backslash => 0x31,
+        Semicolon => 0x33,
+        Quote => 0x34,
+        Backtick => 0x35,
+        Comma => 0x36,
+        Period => 0x37,
+        Slash => 0x38,
+        Insert => 0x49,
+        Home => 0x4A,
+        PageUp => 0x4B,
+        Delete => 0x4C,
+        End => 0x4D,
+        PageDown => 0x4E,
+        ArrowRight => 0x4F,
+        ArrowLeft => 0x50,
+        ArrowDown => 0x51,
+        ArrowUp => 0x52,
+        _ => return None,
+    })
 }
 
 /// Tray icon with Open / Quit. Clicking the icon shows the window.
@@ -326,7 +420,7 @@ struct Gui {
     visible_mutex: Option<win::NamedMutex>,
     /// Preview the selected profile on the mouse while the window is open.
     preview: bool,
-    recorder: Option<win::Recorder>,
+    recorder: Option<Recording>,
     quit: Arc<AtomicBool>,
     _tray: Option<tray_icon::TrayIcon>,
 
@@ -987,10 +1081,16 @@ impl Gui {
             None => {
                 if ui
                     .add(egui::Button::new(RichText::new("Record keystrokes").size(15.0)).min_size(egui::vec2(190.0, 30.0)))
-                    .on_hover_text("Replaces this macro with the keys you type.")
+                    .on_hover_text("Replaces this macro with the keys you type while this window is in front.")
                     .clicked()
                 {
-                    self.recorder = Some(win::Recorder::start());
+                    self.recorder = Some(Recording::new());
+                    // Make sure no text field or button grabs the keys.
+                    ui.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
                 }
                 ui.checkbox(&mut self.record_delays, "Record the delays between keys");
                 ui.add_enabled_ui(!self.record_delays, |ui| {
@@ -999,15 +1099,21 @@ impl Gui {
                 });
             }
             Some(rec) => {
-                ui.label(RichText::new(format!("RECORDING… type your keys now ({} so far)", rec.count())).color(Color32::from_rgb(235, 80, 80)).size(15.0));
+                ui.label(RichText::new(format!("RECORDING… type your keys now ({} so far)", rec.steps.len())).color(Color32::from_rgb(235, 80, 80)).size(15.0));
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
                 if ui.add(egui::Button::new(RichText::new("Stop recording").size(15.0)).min_size(egui::vec2(90.0, 30.0))).clicked() {
-                    let keys = self.recorder.take().unwrap().stop();
-                    m.events = recorded_to_events(&keys);
-                    if !self.record_delays {
-                        for e in &mut m.events {
-                            e.delay_ms = self.fixed_delay;
+                    let mut events = self.recorder.take().unwrap().into_events();
+                    app::log(&format!("recorder: {} steps captured", events.len()));
+                    if events.is_empty() {
+                        self.message = "No keys were captured; the macro was left unchanged.".into();
+                    } else {
+                        if !self.record_delays {
+                            for e in &mut events {
+                                e.delay_ms = self.fixed_delay;
+                            }
                         }
+                        self.message = format!("Recorded {} steps. Click Save to keep them.", events.len());
+                        m.events = events;
                     }
                 }
             }
@@ -1229,6 +1335,9 @@ impl eframe::App for Gui {
                 start_switcher();
             }
         }
+        if let Some(rec) = &mut self.recorder {
+            rec.capture(ctx);
+        }
         self.poll_status();
         ctx.request_repaint_after(Duration::from_millis(800));
 
@@ -1293,9 +1402,7 @@ impl eframe::App for Gui {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(r) = self.recorder.take() {
-            let _ = r.stop();
-        }
+        self.recorder = None;
         if self.dirty() {
             self.save();
         }

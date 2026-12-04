@@ -1,5 +1,5 @@
 //! Win32 helpers for the settings window: our own window handle, show/hide,
-//! named mutexes, the E9 icon, and a keyboard recorder for macros.
+//! named mutexes, the E9 icon, program icons and PNG loading.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -14,18 +14,11 @@ extern "system" {
     fn ShowWindow(h: Handle, cmd: i32) -> i32;
     fn SetForegroundWindow(h: Handle) -> i32;
     fn IsWindowVisible(h: Handle) -> i32;
-    fn SetWindowsHookExW(id: i32, f: extern "system" fn(i32, usize, isize) -> isize, m: Handle, tid: u32) -> Handle;
-    fn UnhookWindowsHookEx(h: Handle) -> i32;
-    fn CallNextHookEx(h: Handle, code: i32, w: usize, l: isize) -> isize;
-    fn GetMessageW(msg: *mut [u8; 48], h: Handle, a: u32, b: u32) -> i32;
-    fn PostThreadMessageW(tid: u32, msg: u32, w: usize, l: isize) -> i32;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcessId() -> u32;
-    fn GetCurrentThreadId() -> u32;
-    fn GetModuleHandleW(name: *const u16) -> Handle;
     fn CreateMutexW(sa: *mut c_void, owner: i32, name: *const u16) -> Handle;
     fn CloseHandle(h: Handle) -> i32;
     fn GetLastError() -> u32;
@@ -268,71 +261,4 @@ pub fn load_png(path: &str) -> Option<(Vec<u8>, u32, u32)> {
         _ => return None,
     };
     Some((rgba, info.width, info.height))
-}
-
-// ---------- macro recorder ----------
-
-/// (virtual key, released?, time in ms)
-pub type KeyEvent = (u8, bool, u32);
-
-static RECORDED: Mutex<Vec<KeyEvent>> = Mutex::new(Vec::new());
-static HELD: Mutex<[bool; 256]> = Mutex::new([false; 256]);
-
-#[repr(C)]
-struct KbdLlHook {
-    vk: u32,
-    scan: u32,
-    flags: u32,
-    time: u32,
-    extra: usize,
-}
-
-extern "system" fn kb_hook(code: i32, w: usize, l: isize) -> isize {
-    if code >= 0 {
-        let k = unsafe { &*(l as *const KbdLlHook) };
-        let up = matches!(w, 0x101 | 0x105); // WM_KEYUP, WM_SYSKEYUP
-        let vk = (k.vk & 0xFF) as u8;
-        let mut held = HELD.lock().unwrap();
-        // Ignore auto-repeat: only record a press if the key wasn't down.
-        if up || !held[vk as usize] {
-            held[vk as usize] = !up;
-            RECORDED.lock().unwrap().push((vk, up, k.time));
-        }
-    }
-    unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
-}
-
-/// Records every key press/release system-wide until stopped.
-pub struct Recorder {
-    thread_id: u32,
-    join: Option<std::thread::JoinHandle<()>>,
-}
-
-impl Recorder {
-    pub fn start() -> Recorder {
-        RECORDED.lock().unwrap().clear();
-        *HELD.lock().unwrap() = [false; 256];
-        let (tx, rx) = std::sync::mpsc::channel();
-        let join = std::thread::spawn(move || unsafe {
-            let hook = SetWindowsHookExW(13, kb_hook, GetModuleHandleW(std::ptr::null()), 0); // WH_KEYBOARD_LL
-            let _ = tx.send(GetCurrentThreadId());
-            let mut msg = [0u8; 48];
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {}
-            UnhookWindowsHookEx(hook);
-        });
-        let thread_id = rx.recv().unwrap_or(0);
-        Recorder { thread_id, join: Some(join) }
-    }
-
-    pub fn count(&self) -> usize {
-        RECORDED.lock().unwrap().len()
-    }
-
-    pub fn stop(mut self) -> Vec<KeyEvent> {
-        unsafe { PostThreadMessageW(self.thread_id, 0x0012, 0, 0) }; // WM_QUIT
-        if let Some(j) = self.join.take() {
-            let _ = j.join();
-        }
-        std::mem::take(&mut *RECORDED.lock().unwrap())
-    }
 }
