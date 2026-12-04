@@ -110,6 +110,10 @@ pub fn used_macro_slots(p: &Profile) -> Vec<u8> {
 /// Every packet needed to put a profile on the mouse, in the vendor app's
 /// order.
 pub fn profile_packets(p: &Profile) -> Vec<Packet> {
+    // Buttons that play a macro use that macro's repeat setting.
+    let mut synced = p.clone();
+    synced.sync_macro_bindings();
+    let p = &synced;
     let mut out = vec![packet(cmd::SLOT, 0, 1, &[p.slot])];
 
     // Buttons: 17 x 3 bytes, split 9 + 8.
@@ -147,7 +151,7 @@ pub fn profile_packets(p: &Profile) -> Vec<Packet> {
     if !slots.is_empty() {
         out.push(packet(cmd::MACRO_PRELUDE, 0, 1, &[0xFF]));
         for s in slots {
-            let empty = Macro { events: vec![] };
+            let empty = Macro::default();
             out.extend(macro_packets(s, p.macros.get(&s).unwrap_or(&empty)));
         }
     }
@@ -190,6 +194,7 @@ mod tests {
                 MacroEvent { release: false, kind: 3, code: 0x1E, delay_ms: 1000 },
                 MacroEvent { release: true, kind: 3, code: 0x1E, delay_ms: 0 },
             ],
+            ..Default::default()
         };
         let ps = macro_packets(1, &m);
         assert_eq!(ps.len(), 1);
@@ -199,7 +204,7 @@ mod tests {
     #[test]
     fn long_macro_splits() {
         let ev = MacroEvent { release: false, kind: 3, code: 4, delay_ms: 10 };
-        let m = Macro { events: vec![ev; 10] }; // 30 bytes -> 2 parts
+        let m = Macro { events: vec![ev; 10], ..Default::default() }; // 30 bytes -> 2 parts
         let ps = macro_packets(2, &m);
         assert_eq!(ps.len(), 2);
         assert_eq!(ps[0][3], 0x02);

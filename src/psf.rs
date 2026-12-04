@@ -167,7 +167,8 @@ pub fn import(path: &Path) -> Result<Profile, String> {
             if v >> 16 == 0x90 {
                 let slot = ((v >> 8) & 0x0F) as u8;
                 let events = convert_actions(key_actions.get(&i).map(|s| s.as_str()).unwrap_or(""), *key_action_num.get(&i).unwrap_or(&0));
-                p.macros.entry(slot).or_insert(Macro { events });
+                let (mode, count) = (((v >> 12) & 0xF) as u8, (v & 0xFF) as u8);
+                p.macros.entry(slot).or_insert(Macro { events, mode, count });
             }
         }
     }

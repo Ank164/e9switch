@@ -22,9 +22,41 @@ pub struct MacroEvent {
     pub delay_ms: u16,
 }
 
+/// What a button does with its macro.
+pub const REPEAT_WHILE_HELD: u8 = 1;
+pub const REPEAT_TIMES: u8 = 2;
+pub const REPEAT_TOGGLE: u8 = 4;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Macro {
     pub events: Vec<MacroEvent>,
+    /// REPEAT_WHILE_HELD, REPEAT_TIMES (play `count` times) or REPEAT_TOGGLE
+    /// (repeat until the button is pressed again).
+    pub mode: u8,
+    pub count: u8,
+}
+
+impl Default for Macro {
+    fn default() -> Self {
+        Macro { events: vec![], mode: REPEAT_TIMES, count: 1 }
+    }
+}
+
+impl Macro {
+    /// Binding code for a button that plays this macro from `slot`:
+    /// 90 [mode<<4 | slot] [count].
+    pub fn binding(&self, slot: u8) -> u32 {
+        let count = if self.mode == REPEAT_TIMES { self.count.max(1) } else { 0 };
+        0x900000 | (self.mode as u32 & 0xF) << 12 | (slot as u32 & 0xF) << 8 | count as u32
+    }
+
+    pub fn repeat_text(&self) -> String {
+        match self.mode {
+            REPEAT_WHILE_HELD => "held".into(),
+            REPEAT_TOGGLE => "toggle".into(),
+            _ => self.count.max(1).to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -200,6 +232,8 @@ impl Profile {
         for (slot, m) in &self.macros {
             writeln!(s).unwrap();
             writeln!(s, "[macro {slot}]").unwrap();
+            writeln!(s, "# repeat: held (while the button is held), toggle (until pressed again), or a number of plays").unwrap();
+            writeln!(s, "repeat = {}", m.repeat_text()).unwrap();
             writeln!(s, "# One event per line: down|up <key> [delay ms after it]. Keys: A, 1, F5, LCtrl, MouseLeft, 0xNN ...").unwrap();
             for e in &m.events {
                 let dir = if e.release { "up" } else { "down" };
@@ -214,6 +248,7 @@ impl Profile {
         let mut p = Profile::default();
         p.macros.clear();
         let mut section = String::new();
+        let mut repeat_set = std::collections::HashSet::new();
         for (ln, raw) in text.lines().enumerate() {
             // `exe =` values are paths, which may contain '#': no comment stripping.
             let is_exe = section == "profile"
@@ -230,12 +265,23 @@ impl Profile {
                     if slot == 0 || slot > 15 {
                         return Err(err("macro slot must be 1..15"));
                     }
-                    p.macros.insert(slot, Macro { events: vec![] });
+                    p.macros.insert(slot, Macro::default());
                 }
                 continue;
             }
             if let Some(slot) = section.strip_prefix("macro ").and_then(|n| n.trim().parse::<u8>().ok()) {
                 let m = p.macros.get_mut(&slot).unwrap();
+                if let Some(v) = line.strip_prefix("repeat").and_then(|r| r.trim_start().strip_prefix('=')) {
+                    let v = v.trim().to_lowercase();
+                    (m.mode, m.count) = match v.as_str() {
+                        "held" => (REPEAT_WHILE_HELD, 0),
+                        "toggle" => (REPEAT_TOGGLE, 0),
+                        "once" => (REPEAT_TIMES, 1),
+                        n => (REPEAT_TIMES, n.parse::<u8>().ok().filter(|&c| c > 0).ok_or_else(|| err("repeat must be held, toggle or a number 1-255"))?),
+                    };
+                    repeat_set.insert(slot);
+                    continue;
+                }
                 let parts: Vec<&str> = line.split_whitespace().collect();
                 if parts.len() < 2 {
                     return Err(err("expected: down|up <key> [delay]"));
@@ -316,7 +362,30 @@ impl Profile {
                 _ => return Err(err("unknown setting")),
             }
         }
+        // Older files keep the repeat mode only in the button codes.
+        for (slot, m) in p.macros.iter_mut() {
+            if !repeat_set.contains(slot) {
+                if let Some(code) = p.buttons.iter().find(|&&c| c >> 16 == 0x90 && ((c >> 8) & 0xF) as u8 == *slot) {
+                    m.mode = ((code >> 12) & 0xF) as u8;
+                    m.count = (code & 0xFF) as u8;
+                }
+            }
+        }
+        p.sync_macro_bindings();
         Ok(p)
+    }
+
+    /// Rewrite every macro button's code from its macro's repeat setting, so
+    /// all buttons playing a macro behave the same.
+    pub fn sync_macro_bindings(&mut self) {
+        for code in self.buttons.iter_mut() {
+            if *code >> 16 == 0x90 {
+                let slot = ((*code >> 8) & 0xF) as u8;
+                if let Some(m) = self.macros.get(&slot) {
+                    *code = m.binding(slot);
+                }
+            }
+        }
     }
 }
 
@@ -343,7 +412,10 @@ mod tests {
                 MacroEvent { release: false, kind: 3, code: 0x1E, delay_ms: 1000 },
                 MacroEvent { release: true, kind: 3, code: 0x1E, delay_ms: 0 },
             ],
+            mode: REPEAT_WHILE_HELD,
+            count: 0,
         });
+        p.buttons[1] = 0x901100;
         let back = Profile::from_text(&p.to_text()).unwrap();
         assert_eq!(p, back);
     }

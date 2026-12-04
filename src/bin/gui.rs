@@ -996,9 +996,11 @@ impl Gui {
             });
         });
         if let Some(s) = new_macro_slot {
-            self.edit.macros.entry(s).or_insert(Macro { events: vec![] });
+            self.edit.macros.entry(s).or_insert(Macro::default());
             self.macro_sel = s;
         }
+        // Macro buttons take their repeat setting from the macro.
+        self.edit.sync_macro_bindings();
     }
 
     fn event_combo(ui: &mut egui::Ui, id: impl std::hash::Hash, e: &mut MacroEvent) {
@@ -1034,11 +1036,21 @@ impl Gui {
             for s in &slots {
                 ui.selectable_value(&mut self.macro_sel, *s, format!("Macro {s}"));
             }
-            if ui.button("➕ New macro").clicked() {
-                if let Some(s) = (1..=15u8).find(|s| !self.edit.macros.contains_key(s)) {
-                    self.edit.macros.insert(s, Macro { events: vec![] });
-                    self.macro_sel = s;
-                }
+            let free = (1..=15u8).find(|s| !self.edit.macros.contains_key(s));
+            if ui.add_enabled(free.is_some(), egui::Button::new("➕ New macro")).clicked() {
+                let s = free.unwrap();
+                self.edit.macros.insert(s, Macro::default());
+                self.macro_sel = s;
+            }
+            let current = self.edit.macros.get(&self.macro_sel).cloned();
+            if ui
+                .add_enabled(free.is_some() && current.is_some(), egui::Button::new("Duplicate"))
+                .on_hover_text("Copy this macro to a new slot, e.g. to use the same keys with a different repeat setting.")
+                .clicked()
+            {
+                let s = free.unwrap();
+                self.edit.macros.insert(s, current.unwrap());
+                self.macro_sel = s;
             }
         });
         ui.separator();
@@ -1053,26 +1065,28 @@ impl Gui {
             ui.label(RichText::new("No button plays this macro yet: set one to “Macro” on the Buttons tab.").color(Color32::from_rgb(230, 180, 80)));
         } else {
             ui.label(format!("Played by button {}", used_by.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ")));
-            // Repeat mode lives in the binding code of each button that plays
-            // this macro: 90 [mode<<4 | slot] [count].
-            let code = self.edit.buttons[used_by[0]];
-            let mut mode = ((code >> 12) & 0xF) as u8;
-            let mut count = (code & 0xFF) as u8;
-            let before = (mode, count);
+        }
+        // Repeat setting belongs to the macro; every button playing it follows.
+        {
+            use e9switch::profile::{REPEAT_TIMES, REPEAT_TOGGLE, REPEAT_WHILE_HELD};
+            let m = self.edit.macros.get_mut(&self.macro_sel).unwrap();
+            let before = (m.mode, m.count);
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("When the button is pressed:").strong());
-                ui.radio_value(&mut mode, 2, "Play");
-                ui.add_enabled(mode == 2, egui::DragValue::new(&mut count).range(1..=255).suffix(" time(s)"));
-                ui.radio_value(&mut mode, 1, "Repeat while held");
-                ui.radio_value(&mut mode, 4, "Repeat until pressed again");
-            });
-            if (mode, count) != before {
-                let count = if mode == 2 { count.max(1) } else { 0 };
-                for &b in &used_by {
-                    let slot = (self.edit.buttons[b] >> 8) & 0xF;
-                    self.edit.buttons[b] = 0x900000 | (mode as u32) << 12 | slot << 8 | count as u32;
+                if ui.radio(m.mode == REPEAT_TIMES, "Play").clicked() && m.mode != REPEAT_TIMES {
+                    m.mode = REPEAT_TIMES;
+                    m.count = m.count.max(1);
                 }
+                let mut c = m.count.max(1);
+                if ui.add_enabled(m.mode == REPEAT_TIMES, egui::DragValue::new(&mut c).range(1..=255).suffix(" time(s)")).changed() {
+                    m.count = c;
+                }
+                ui.radio_value(&mut m.mode, REPEAT_WHILE_HELD, "Repeat while held");
+                ui.radio_value(&mut m.mode, REPEAT_TOGGLE, "Repeat until pressed again");
+            });
+            if (m.mode, m.count) != before {
+                self.edit.sync_macro_bindings();
             }
         }
         ui.add_space(6.0);
