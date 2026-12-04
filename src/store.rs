@@ -34,6 +34,23 @@ pub fn log_path() -> PathBuf {
     root().join("e9switch.log")
 }
 
+/// Profile the settings window wants previewed on the mouse ("" = none).
+/// Only honoured while the settings window is open (see `app`).
+pub fn preview_path() -> PathBuf {
+    root().join("preview.txt")
+}
+
+pub fn write_preview(name: Option<&str>) {
+    let _ = std::fs::create_dir_all(root());
+    let _ = std::fs::write(preview_path(), name.unwrap_or(""));
+}
+
+pub fn read_preview() -> Option<String> {
+    let s = std::fs::read_to_string(preview_path()).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
 pub fn load_settings() -> Settings {
     let mut s = Settings::default();
     if let Ok(text) = std::fs::read_to_string(root().join("settings.ini")) {

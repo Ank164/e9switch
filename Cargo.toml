@@ -3,9 +3,15 @@ name = "e9switch"
 version = "0.1.0"
 edition = "2021"
 description = "Per-game profile switcher for the Solakaka E9 Pro mouse"
+build = "build.rs"
+autobins = false
 
 [dependencies]
 eframe = "0.31"
+tray-icon = "0.19"
+
+[build-dependencies]
+embed-resource = "2.5"
 
 [profile.release]
 opt-level = "s"

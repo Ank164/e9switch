@@ -2,9 +2,9 @@
 //! the mouse. Used by `e9switch-bg.exe` (windowless) and `e9switch run`
 //! (foreground, prints each switch).
 
+use crate::procs::{entry_matches, Proc};
 use crate::profile::Profile;
 use crate::{hid, procs, protocol, store};
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::io::Write;
 
@@ -55,17 +55,17 @@ pub fn log(msg: &str) {
 pub fn choose<'a>(
     profiles: &'a [Profile],
     default_name: &str,
-    foreground: Option<&str>,
-    running: &HashSet<String>,
+    foreground: Option<&Proc>,
+    running: &[Proc],
     only_when_focused: bool,
 ) -> Option<&'a Profile> {
     if let Some(fg) = foreground {
-        if let Some(p) = profiles.iter().find(|p| p.exes.iter().any(|e| e == fg)) {
+        if let Some(p) = profiles.iter().find(|p| p.exes.iter().any(|e| entry_matches(e, fg))) {
             return Some(p);
         }
     }
     if !only_when_focused {
-        if let Some(p) = profiles.iter().find(|p| p.exes.iter().any(|e| running.contains(e))) {
+        if let Some(p) = profiles.iter().find(|p| p.exes.iter().any(|e| running.iter().any(|r| entry_matches(e, r)))) {
             return Some(p);
         }
     }
@@ -79,14 +79,30 @@ pub fn apply(dev: &mut hid::Device, p: &Profile) -> Result<(), String> {
     dev.send_all(&protocol::profile_packets(p))
 }
 
-/// True if a switcher (background or foreground) is already running.
-pub fn is_running() -> bool {
-    let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide(MUTEX_NAME).as_ptr()) };
+fn mutex_exists(name: &str) -> bool {
+    let h = unsafe { OpenMutexW(SYNCHRONIZE, 0, wide(name).as_ptr()) };
     if h.is_null() {
         false
     } else {
         unsafe { CloseHandle(h) };
         true
+    }
+}
+
+/// True if a switcher (background or foreground) is already running.
+pub fn is_running() -> bool {
+    mutex_exists(MUTEX_NAME)
+}
+
+/// Named mutex the settings window holds while it is open and visible.
+pub const GUI_MUTEX_NAME: &str = "Local\\E9Switch.GuiVisible";
+
+/// Profile to preview because the settings window is showing it, if any.
+fn gui_preview() -> Option<String> {
+    if mutex_exists(GUI_MUTEX_NAME) {
+        store::read_preview()
+    } else {
+        None
     }
 }
 
@@ -131,9 +147,16 @@ pub fn run() -> bool {
             last_errors = errors;
         }
 
-        let running = procs::running_exes();
-        let fg = procs::foreground_exe();
-        match choose(&profiles, &settings.default_profile, fg.as_deref(), &running, settings.only_when_focused) {
+        // In focus mode only the foreground window matters, so skip the
+        // (relatively costly) scan of every process.
+        let running = if settings.only_when_focused { Vec::new() } else { procs::running(true) };
+        let fg = procs::foreground();
+        let preview = gui_preview();
+        let target = match preview.as_deref().and_then(|n| profiles.iter().find(|p| p.name.eq_ignore_ascii_case(n))) {
+            Some(p) => Some(p),
+            None => choose(&profiles, &settings.default_profile, fg.as_ref(), &running, settings.only_when_focused),
+        };
+        match target {
             Some(target) => {
                 warned_empty = false;
                 if device.is_none() {
@@ -156,7 +179,8 @@ pub fn run() -> bool {
                     if applied.as_deref() != Some(text.as_str()) {
                         match apply(dev, target) {
                             Ok(()) => {
-                                log(&format!("applied profile '{}'", target.name));
+                                let why = if preview.is_some() { " (preview from settings window)" } else { "" };
+                                log(&format!("applied profile '{}'{why}", target.name));
                                 applied = Some(text);
                             }
                             Err(e) => {
@@ -196,12 +220,30 @@ mod tests {
     #[test]
     fn chooses_foreground_then_running_then_default() {
         let ps = vec![prof("Default", &[]), prof("A", &["a.exe"]), prof("B", &["b.exe"])];
-        let running: HashSet<String> = ["a.exe", "b.exe"].iter().map(|s| s.to_string()).collect();
-        assert_eq!(choose(&ps, "Default", Some("b.exe"), &running, false).unwrap().name, "B");
-        assert_eq!(choose(&ps, "Default", Some("explorer.exe"), &running, false).unwrap().name, "A");
-        assert_eq!(choose(&ps, "Default", None, &HashSet::new(), false).unwrap().name, "Default");
+        let a = Proc::from_path(r"C:\x\a.exe");
+        let b = Proc::from_path(r"C:\x\b.exe");
+        let explorer = Proc::from_path(r"C:\Windows\explorer.exe");
+        let running = vec![a.clone(), b.clone()];
+        assert_eq!(choose(&ps, "Default", Some(&b), &running, false).unwrap().name, "B");
+        assert_eq!(choose(&ps, "Default", Some(&explorer), &running, false).unwrap().name, "A");
+        assert_eq!(choose(&ps, "Default", None, &[], false).unwrap().name, "Default");
         // Focus mode: a game that is running but not in front doesn't count.
-        assert_eq!(choose(&ps, "Default", Some("b.exe"), &running, true).unwrap().name, "B");
-        assert_eq!(choose(&ps, "Default", Some("explorer.exe"), &running, true).unwrap().name, "Default");
+        assert_eq!(choose(&ps, "Default", Some(&b), &running, true).unwrap().name, "B");
+        assert_eq!(choose(&ps, "Default", Some(&explorer), &running, true).unwrap().name, "Default");
+    }
+
+    #[test]
+    fn same_game_in_two_folders_gets_its_own_profile() {
+        let ps = vec![
+            prof("Default", &[]),
+            prof("Live", &[r"D:\Games\WoW\Wow.exe"]),
+            prof("PTR", &[r"D:\Games\WoW-PTR\Wow.exe"]),
+        ];
+        let live = Proc::from_path(r"D:\Games\WoW\Wow.exe");
+        let ptr = Proc::from_path(r"D:\Games\WoW-PTR\Wow.exe");
+        let other = Proc::from_path(r"E:\Elsewhere\Wow.exe");
+        assert_eq!(choose(&ps, "Default", Some(&live), &[], true).unwrap().name, "Live");
+        assert_eq!(choose(&ps, "Default", Some(&ptr), &[], true).unwrap().name, "PTR");
+        assert_eq!(choose(&ps, "Default", Some(&other), &[], true).unwrap().name, "Default");
     }
 }

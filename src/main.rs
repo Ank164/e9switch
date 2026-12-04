@@ -32,9 +32,9 @@ fn list() {
     for e in errors {
         println!("  ! {e}");
     }
-    let running = procs::running_exes();
-    let fg = procs::foreground_exe();
-    if let Some(p) = app::choose(&profiles, &settings.default_profile, fg.as_deref(), &running, settings.only_when_focused) {
+    let running = procs::running(!settings.only_when_focused);
+    let fg = procs::foreground();
+    if let Some(p) = app::choose(&profiles, &settings.default_profile, fg.as_ref(), &running, settings.only_when_focused) {
         println!("Right now this would use: {}", p.name);
     }
     println!("Switcher: {}", if app::is_running() { "running" } else { "NOT running (start it with: e9switch start)" });
@@ -42,8 +42,9 @@ fn list() {
 
 fn link(name: &str, exe: &str) -> Result<(), String> {
     let mut p = find_profile(name)?;
-    let exe = exe.rsplit(['\\', '/']).next().unwrap_or(exe).to_lowercase();
-    if !p.exes.contains(&exe) {
+    // A full path links that exact file; a bare name links it in any folder.
+    let exe = exe.trim().trim_matches('"').to_string();
+    if !p.exes.iter().any(|e| e.eq_ignore_ascii_case(&exe)) {
         p.exes.push(exe.clone());
     }
     store::save_profile(&p).map_err(|e| e.to_string())?;
@@ -70,9 +71,11 @@ fn new_profile(name: &str, from: Option<&str>) -> Result<(), String> {
 fn startup(on: bool) -> Result<(), String> {
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let status = if on {
-        let exe = bg_exe()?;
+        // Prefer the tray app (it starts the switcher); fall back to the bare switcher.
+        let gui = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("e9switch-gui.exe");
+        let cmdline = if gui.exists() { format!("\"{}\" --tray", gui.display()) } else { format!("\"{}\"", bg_exe()?.display()) };
         std::process::Command::new("reg")
-            .args(["add", key, "/v", "E9Switch", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe.display()), "/f"])
+            .args(["add", key, "/v", "E9Switch", "/t", "REG_SZ", "/d", &cmdline, "/f"])
             .status()
     } else {
         std::process::Command::new("reg").args(["delete", key, "/v", "E9Switch", "/f"]).status()

@@ -33,19 +33,26 @@ pub fn convert_actions(hex: &str, count: usize) -> Vec<MacroEvent> {
             Some(n) if n[0] == 0x03 => ((n[1] as u32) << 16 | (n[2] as u32) << 8 | n[3] as u32).min(0xFFF) as u16,
             _ => 0,
         };
-        let dc = VK_TO_DEVICE[r[0] as usize];
-        let (kind, code) = match dc {
-            0..=0x90 => (3, dc),
-            0x91..=0xE7 => (2, 1u8 << (dc & 7)),
-            0xF0..=0xF4 => (1, 1u8 << (dc & 7)),
-            0xF5 => (4, r[3]),
-            0xF6 => (5, r[3]),
-            0xF7 => (6, r[3]),
-            _ => continue,
-        };
+        let Some((kind, code)) = vk_to_event(r[0], r[3]) else { continue };
         out.push(MacroEvent { release: r[1] & 0x80 != 0, kind, code, delay_ms: delay });
     }
     out
+}
+
+/// Windows virtual-key code -> macro event (kind, code), the same way the
+/// vendor app does it. `extra` is only used by wheel events.
+pub fn vk_to_event(vk: u8, extra: u8) -> Option<(u8, u8)> {
+    let dc = VK_TO_DEVICE[vk as usize];
+    Some(match dc {
+        0 => return None,
+        0x01..=0x90 => (3, dc),
+        0x91..=0xE7 => (2, 1u8 << (dc & 7)),
+        0xF0..=0xF4 => (1, 1u8 << (dc & 7)),
+        0xF5 => (4, extra),
+        0xF6 => (5, extra),
+        0xF7 => (6, extra),
+        _ => return None,
+    })
 }
 
 pub fn import(path: &Path) -> Result<Profile, String> {
@@ -88,7 +95,7 @@ pub fn import(path: &Path) -> Result<Profile, String> {
     p.exes = (0..3)
         .filter_map(|i| get(&format!("GameFile{i}")))
         .filter(|s| !s.is_empty())
-        .map(|s| s.rsplit(['\\', '/']).next().unwrap_or(s).to_lowercase())
+        .map(|s| s.to_string())
         .collect();
 
     for i in 0..NUM_DPI {

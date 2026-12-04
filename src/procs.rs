@@ -38,39 +38,39 @@ extern "system" {
 const TH32CS_SNAPPROCESS: u32 = 0x2;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 
-/// Lower-case exe file names (e.g. "valorant.exe") of every running process.
-pub fn running_exes() -> HashSet<String> {
-    let mut set = HashSet::new();
-    unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if snap as isize == -1 {
-            return set;
-        }
-        let mut e: ProcessEntry32W = std::mem::zeroed();
-        e.size = std::mem::size_of::<ProcessEntry32W>() as u32;
-        if Process32FirstW(snap, &mut e) != 0 {
-            loop {
-                let end = e.exe_file.iter().position(|&c| c == 0).unwrap_or(260);
-                set.insert(String::from_utf16_lossy(&e.exe_file[..end]).to_lowercase());
-                if Process32NextW(snap, &mut e) == 0 {
-                    break;
-                }
-            }
-        }
-        CloseHandle(snap);
-    }
-    set
+/// A running program: lower-case file name, and lower-case full path when
+/// Windows lets us read it (it may not for some protected processes).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Proc {
+    pub name: String,
+    pub path: Option<String>,
 }
 
-/// Lower-case exe file name of the process that owns the foreground window.
-pub fn foreground_exe() -> Option<String> {
+impl Proc {
+    pub fn from_path(path: &str) -> Proc {
+        let lower = path.to_lowercase();
+        Proc { name: file_name(&lower).to_string(), path: Some(lower) }
+    }
+}
+
+pub fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Does a profile's program entry match this process?
+/// Entries with a folder (`C:\Games\WoW\Wow.exe`) match that exact file;
+/// bare names (`wow.exe`) match that program in any folder.
+pub fn entry_matches(entry: &str, p: &Proc) -> bool {
+    let e = entry.trim().to_lowercase();
+    if e.contains(['\\', '/']) {
+        p.path.as_deref() == Some(e.as_str())
+    } else {
+        p.name == e
+    }
+}
+
+fn image_path(pid: u32) -> Option<String> {
     unsafe {
-        let w = GetForegroundWindow();
-        if w.is_null() {
-            return None;
-        }
-        let mut pid = 0;
-        GetWindowThreadProcessId(w, &mut pid);
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {
             return None;
@@ -79,10 +79,66 @@ pub fn foreground_exe() -> Option<String> {
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
         CloseHandle(h);
-        if !ok {
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Every running process. Full paths are looked up only when `with_paths`
+/// (it costs one OpenProcess per process).
+pub fn running(with_paths: bool) -> Vec<Proc> {
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap as isize == -1 {
+            return out;
+        }
+        let mut e: ProcessEntry32W = std::mem::zeroed();
+        e.size = std::mem::size_of::<ProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut e) != 0 {
+            loop {
+                let end = e.exe_file.iter().position(|&c| c == 0).unwrap_or(260);
+                let name = String::from_utf16_lossy(&e.exe_file[..end]).to_lowercase();
+                let path = if with_paths { image_path(e.pid).map(|p| p.to_lowercase()) } else { None };
+                out.push(Proc { name, path });
+                if Process32NextW(snap, &mut e) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+/// Lower-case exe file names of every running process.
+pub fn running_exes() -> HashSet<String> {
+    running(false).into_iter().map(|p| p.name).collect()
+}
+
+/// The process that owns the foreground window.
+pub fn foreground() -> Option<Proc> {
+    unsafe {
+        let w = GetForegroundWindow();
+        if w.is_null() {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        full.rsplit(['\\', '/']).next().map(|s| s.to_lowercase())
+        let mut pid = 0;
+        GetWindowThreadProcessId(w, &mut pid);
+        image_path(pid).map(|p| Proc::from_path(&p))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_entries_match_exact_location_only() {
+        let a = Proc::from_path(r"D:\Games\WoW\Wow.exe");
+        let b = Proc::from_path(r"C:\WoW-PTR\Wow.exe");
+        assert!(entry_matches(r"d:\games\wow\WOW.exe", &a));
+        assert!(!entry_matches(r"D:\Games\WoW\Wow.exe", &b));
+        // Bare names match anywhere.
+        assert!(entry_matches("wow.exe", &a) && entry_matches("Wow.exe", &b));
     }
 }

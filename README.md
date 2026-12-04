@@ -22,16 +22,23 @@ the switcher and the command-line tool use only Windows itself.
 Open **E9Switch** from the Start menu or the desktop. The window has:
 
 - **Profiles** (left): new, copy, delete, make default, import from the E9PRO app.
-- **Games**: link programs. Pick from the running programs or type an exe name.
+- **Games**: **Browse for a game…** links an exact `.exe` file, so the same
+  game installed in two folders can have different profiles. (Links by name
+  only, from older versions, still match in any folder.)
 - **Buttons**: what each of the 17 buttons does (key with modifiers, mouse
   button, DPI up/down, macro, or a raw vendor code).
-- **Macros**: step-by-step editor (press/release, key, delay).
-- **DPI**, **Lighting**, **Sensor & power**.
-- Top bar: auto-switching on/off, **Start with Windows**, and **Only while the
-  game window is active** (on: tabbing out goes back to the default profile).
+- **Macros**: **Record keystrokes** (captures keys and timing), or edit the
+  steps by hand (press/release, key, delay).
+- **DPI**, **Lighting** (the mouse's built-in effects; it has no custom
+  colors), **Sensor & power**.
+- Top bar: auto-switching on/off, **Start with Windows**, **Only while the
+  game window is active**, and **Show the profile I'm editing on the mouse**.
 
-Click **Save changes**. If that profile is active, the mouse updates within
-a second.
+While the window is open, the mouse shows the profile you're editing, and
+**Save changes** applies right away. The X button hides the window to the
+tray; game switching takes over again. The tray icon (it may be in the ^
+overflow) has Open and Quit. Start with Windows launches it straight to the
+tray.
 
 Programs: `e9switch-gui.exe` (the window), `e9switch-bg.exe` (the background
 switcher that starts with Windows), `e9switch.exe` (command line).

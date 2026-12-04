@@ -1,17 +1,23 @@
-//! E9Switch settings window.
+//! E9Switch settings window (and tray icon).
 //!
-//! Edits the same profile files the background switcher reads. Saving a
-//! profile is all it takes: the switcher notices the change and pushes it to
-//! the mouse if that profile is active.
+//! Edits the same profile files the background switcher reads. While the
+//! window is visible, the mouse previews the profile being edited; saving
+//! pushes the change right away. Closing the window hides it to the tray.
 #![windows_subsystem = "windows"]
+
+mod win;
 
 use e9switch::profile::{Macro, MacroEvent, Profile, NUM_BUTTONS};
 use e9switch::{app, keys, procs, store};
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const LIGHTING_MODES: [&str; 10] = [
+/// Lighting effects by device mode number (index = mode).
+const LIGHTING_MODES: [&str; 11] = [
+    "None (lights off)",
     "Spectral Gradient",
     "Respiratory Chasing",
     "Colorful Streaming",
@@ -21,7 +27,7 @@ const LIGHTING_MODES: [&str; 10] = [
     "Colorful Overlay",
     "Stars Twinkling",
     "Explosion Flash",
-    "Blue Full",
+    "Blue Full (experimental)",
 ];
 const POLLING: [u16; 4] = [125, 250, 500, 1000];
 const MOUSE_BUTTONS: [(u32, &str); 7] = [
@@ -102,8 +108,9 @@ fn set_startup(on: bool) {
     let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let mut cmd = std::process::Command::new("reg");
     if on {
-        let bg = sibling("e9switch-bg.exe");
-        cmd.args(["add", key, "/v", "E9Switch", "/t", "REG_SZ", "/d", &format!("\"{}\"", bg.display()), "/f"]);
+        // Start this app hidden in the tray; it starts the switcher.
+        let me = std::env::current_exe().unwrap_or_else(|_| sibling("e9switch-gui.exe"));
+        cmd.args(["add", key, "/v", "E9Switch", "/t", "REG_SZ", "/d", &format!("\"{}\" --tray", me.display()), "/f"]);
     } else {
         cmd.args(["delete", key, "/v", "E9Switch", "/f"]);
     }
@@ -118,6 +125,114 @@ impl NoWindow for std::process::Command {
         use std::os::windows::process::CommandExt;
         self.creation_flags(0x0800_0000) // CREATE_NO_WINDOW
     }
+}
+
+/// Turn recorded key presses into macro steps; each step waits until the
+/// next key event (capped at the mouse's 4095 ms limit).
+fn recorded_to_events(keys: &[win::KeyEvent]) -> Vec<MacroEvent> {
+    let mut out = Vec::new();
+    for (i, &(vk, up, t)) in keys.iter().enumerate() {
+        let Some((kind, code)) = e9switch::psf::vk_to_event(vk, 0) else { continue };
+        let delay = keys.get(i + 1).map(|n| n.2.wrapping_sub(t).min(4095)).unwrap_or(0) as u16;
+        out.push(MacroEvent { release: up, kind, code, delay_ms: delay });
+    }
+    out
+}
+
+/// Tray icon with Open / Quit. Clicking the icon shows the window.
+fn make_tray(hwnd: isize, ctx: egui::Context, quit: Arc<AtomicBool>) -> Option<tray_icon::TrayIcon> {
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+    use tray_icon::{TrayIconBuilder, TrayIconEvent};
+    let (rgba, w, h) = win::icon_rgba(32);
+    let icon = tray_icon::Icon::from_rgba(rgba, w, h).ok()?;
+    let menu = Menu::new();
+    let open = MenuItem::new("Open E9Switch", true, None);
+    let exit = MenuItem::new("Quit E9Switch", true, None);
+    menu.append_items(&[&open, &exit]).ok()?;
+    let open_id = open.id().clone();
+    let exit_id = exit.id().clone();
+    let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("E9Switch").with_icon(icon).build().ok()?;
+
+    let c = ctx.clone();
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        if let TrayIconEvent::Click { button: tray_icon::MouseButton::Left, button_state: tray_icon::MouseButtonState::Up, .. } = e {
+            win::show(hwnd);
+            c.request_repaint();
+        }
+    }));
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        if e.id == open_id {
+            win::show(hwnd);
+        } else if e.id == exit_id {
+            quit.store(true, Ordering::SeqCst);
+            // The window must be awake to save and close cleanly.
+            win::show(hwnd);
+        }
+        ctx.request_repaint();
+    }));
+    Some(tray)
+}
+
+/// Standard Windows "Open" dialog filtered to .exe files.
+fn browse_for_exe() -> Option<String> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct OpenFileNameW {
+        struct_size: u32,
+        owner: *mut c_void,
+        instance: *mut c_void,
+        filter: *const u16,
+        custom_filter: *mut u16,
+        max_cust_filter: u32,
+        filter_index: u32,
+        file: *mut u16,
+        max_file: u32,
+        file_title: *mut u16,
+        max_file_title: u32,
+        initial_dir: *const u16,
+        title: *const u16,
+        flags: u32,
+        file_offset: u16,
+        file_extension: u16,
+        def_ext: *const u16,
+        cust_data: isize,
+        hook: *mut c_void,
+        template_name: *const u16,
+        reserved_ptr: *mut c_void,
+        reserved: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut c_void;
+    }
+    let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+    let mut filter = wide("Programs (*.exe)");
+    filter.push(0);
+    filter.extend(wide("*.exe"));
+    filter.extend([0, 0]);
+    let mut title = wide("Choose the game's .exe");
+    title.push(0);
+    let mut buf = vec![0u16; 4096];
+    let mut ofn: OpenFileNameW = unsafe { std::mem::zeroed() };
+    ofn.struct_size = std::mem::size_of::<OpenFileNameW>() as u32;
+    ofn.owner = unsafe { GetForegroundWindow() };
+    ofn.filter = filter.as_ptr();
+    ofn.filter_index = 1;
+    ofn.file = buf.as_mut_ptr();
+    ofn.max_file = buf.len() as u32;
+    ofn.title = title.as_ptr();
+    // OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT
+    ofn.flags = 0x0008_0000 | 0x1000 | 0x800 | 0x8 | 0x0200_0000;
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..end]))
 }
 
 fn sibling(name: &str) -> PathBuf {
@@ -156,8 +271,6 @@ struct Gui {
     edit: Profile,
     settings: store::Settings,
     tab: Tab,
-    running_exes: Vec<String>,
-    new_exe: String,
     macro_sel: u8,
     status_checked: Instant,
     switcher_running: bool,
@@ -166,18 +279,38 @@ struct Gui {
     startup: bool,
     message: String,
     link_xy: bool,
+
+    /// Our native window (for tray show/hide).
+    hwnd: isize,
+    /// Visible on the previous frame.
+    was_visible: bool,
+    /// Held while the window is visible: tells the switcher to preview.
+    visible_mutex: Option<win::NamedMutex>,
+    /// Preview the selected profile on the mouse while the window is open.
+    preview: bool,
+    recorder: Option<win::Recorder>,
+    quit: Arc<AtomicBool>,
+    _tray: Option<tray_icon::TrayIcon>,
 }
 
 impl Gui {
-    fn new() -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let quit = Arc::new(AtomicBool::new(false));
+        let hwnd = win::find_window(0);
+        let tray = make_tray(hwnd, cc.egui_ctx.clone(), quit.clone());
         let mut g = Gui {
+            hwnd,
+            was_visible: false,
+            visible_mutex: None,
+            preview: true,
+            recorder: None,
+            quit,
+            _tray: tray,
             profiles: vec![],
             sel: 0,
             edit: Profile::default(),
             settings: store::load_settings(),
             tab: Tab::Games,
-            running_exes: vec![],
-            new_exe: String::new(),
             macro_sel: 1,
             status_checked: Instant::now() - Duration::from_secs(10),
             switcher_running: false,
@@ -201,7 +334,6 @@ impl Gui {
             start_switcher();
         }
         g.select(g.profiles.iter().position(|p| p.name.eq_ignore_ascii_case(&g.settings.default_profile)).unwrap_or(0));
-        g.refresh_running();
         g
     }
 
@@ -217,6 +349,34 @@ impl Gui {
             self.link_xy = p.dpi_x == p.dpi_y;
             self.macro_sel = *p.macros.keys().next().unwrap_or(&1);
         }
+        self.update_preview();
+    }
+
+    /// Tell the switcher which profile to show on the mouse while we're open.
+    fn update_preview(&self) {
+        let name = self.profiles.get(self.sel).map(|p| p.name.as_str());
+        store::write_preview(if self.preview && self.visible_mutex.is_some() { name } else { None });
+    }
+
+    /// Called when the window becomes visible or hidden.
+    fn set_visible(&mut self, visible: bool) {
+        if visible {
+            if self.visible_mutex.is_none() {
+                self.visible_mutex = win::NamedMutex::acquire(app::GUI_MUTEX_NAME);
+            }
+        } else {
+            self.visible_mutex = None;
+        }
+        self.update_preview();
+    }
+
+    fn hide_to_tray(&mut self) {
+        if self.dirty() {
+            self.save();
+        }
+        win::hide(self.hwnd);
+        self.set_visible(false);
+        self.was_visible = false;
     }
 
     fn dirty(&self) -> bool {
@@ -251,12 +411,6 @@ impl Gui {
         self.reload();
         let i = self.profiles.iter().position(|p| p.name == name).unwrap_or(0);
         self.select(i);
-    }
-
-    fn refresh_running(&mut self) {
-        let mut v: Vec<String> = procs::running_exes().into_iter().filter(|e| e.ends_with(".exe")).collect();
-        v.sort();
-        self.running_exes = v;
     }
 
     fn unique_name(&self, base: &str) -> String {
@@ -344,6 +498,18 @@ impl Gui {
                 let _ = store::save_settings(&self.settings);
             }
         });
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut self.preview, "Show the profile I'm editing on the mouse while this window is open")
+                .on_hover_text("Saved changes appear on the mouse right away.\nGame switching resumes when you close (hide) this window.")
+                .changed()
+            {
+                self.update_preview();
+            }
+            if self.preview && self.switcher_running {
+                ui.label(RichText::new(format!("(previewing {})", self.edit.name)).weak());
+            }
+        });
     }
 
     fn profile_list(&mut self, ui: &mut egui::Ui) {
@@ -409,64 +575,49 @@ impl Gui {
             ui.label("Profile name:");
             ui.text_edit_singleline(&mut self.edit.name);
         });
-        ui.add_space(10.0);
-        ui.label(RichText::new("Use this profile when these programs are running").strong());
-        if self.settings.only_when_focused {
-            ui.label("(only while their window is the active one)");
-        }
-        ui.add_space(4.0);
+        ui.add_space(12.0);
+        ui.label(RichText::new("Games that use this profile").strong().size(15.0));
+        ui.label(if self.settings.only_when_focused {
+            "The profile switches on while one of these games is the active window."
+        } else {
+            "The profile switches on while one of these games is running."
+        });
+        ui.add_space(6.0);
         let mut remove = None;
-        for (i, e) in self.edit.exes.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(format!("  • {e}"));
-                if ui.small_button("remove").clicked() {
+        egui::Grid::new("games").striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
+            for (i, e) in self.edit.exes.iter().enumerate() {
+                if e.contains(['\\', '/']) {
+                    ui.label(RichText::new(procs::file_name(e)).strong());
+                    ui.label(RichText::new(e).weak());
+                } else {
+                    ui.label(RichText::new(e).strong());
+                    ui.label(RichText::new("any folder (linked by name)").weak());
+                }
+                if ui.button("Remove").clicked() {
                     remove = Some(i);
                 }
-            });
-        }
+                ui.end_row();
+            }
+        });
         if let Some(i) = remove {
             self.edit.exes.remove(i);
         }
         if self.edit.exes.is_empty() {
-            ui.label(RichText::new("  No programs linked. This profile is only used if it's the default.").italics());
+            ui.label(RichText::new("No games linked. This profile is only used when it's the default.").italics());
         }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label("Add a running program:");
-            let mut pick: Option<String> = None;
-            egui::ComboBox::from_id_salt("running")
-                .width(260.0)
-                .selected_text("choose…")
-                .show_ui(ui, |ui| {
-                    for e in &self.running_exes {
-                        if ui.selectable_label(false, e).clicked() {
-                            pick = Some(e.clone());
-                        }
-                    }
-                });
-            if ui.button("⟳").on_hover_text("Refresh the list").clicked() {
-                self.refresh_running();
-            }
-            if let Some(e) = pick {
-                if !self.edit.exes.contains(&e) {
-                    self.edit.exes.push(e);
+        ui.add_space(10.0);
+        if ui.add(egui::Button::new(RichText::new("📂  Browse for a game…").size(16.0)).min_size(egui::vec2(220.0, 34.0))).clicked() {
+            if let Some(path) = browse_for_exe() {
+                if !self.edit.exes.iter().any(|e| e.eq_ignore_ascii_case(&path)) {
+                    self.edit.exes.push(path);
                 }
             }
-        });
-        ui.horizontal(|ui| {
-            ui.label("…or type its exe name:");
-            ui.add(egui::TextEdit::singleline(&mut self.new_exe).hint_text("game.exe").desired_width(200.0));
-            if ui.button("Add").clicked() {
-                let e = self.new_exe.trim().rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
-                if !e.is_empty() && !self.edit.exes.contains(&e) {
-                    let e = if e.ends_with(".exe") { e } else { format!("{e}.exe") };
-                    self.edit.exes.push(e);
-                }
-                self.new_exe.clear();
-            }
-        });
+        }
         ui.add_space(6.0);
-        ui.label(RichText::new("Tip: start the game first, then pick it from the list.").weak());
+        ui.label(
+            RichText::new("Games are linked by their exact location, so the same game installed in two folders can have different profiles.")
+                .weak(),
+        );
     }
 
     fn key_combo(ui: &mut egui::Ui, id: impl std::hash::Hash, code: &mut u8) {
@@ -620,6 +771,26 @@ impl Gui {
             ui.label(format!("Played by button {}", used_by.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(", ")));
         }
         ui.add_space(6.0);
+        ui.horizontal(|ui| match &self.recorder {
+            None => {
+                if ui
+                    .add(egui::Button::new(RichText::new("⏺  Record keystrokes").size(15.0)).min_size(egui::vec2(190.0, 30.0)))
+                    .on_hover_text("Replaces this macro with the keys you type, including the timing between them.")
+                    .clicked()
+                {
+                    self.recorder = Some(win::Recorder::start());
+                }
+            }
+            Some(rec) => {
+                ui.label(RichText::new(format!("●  Recording… type your keys now ({} so far)", rec.count())).color(Color32::from_rgb(235, 80, 80)).size(15.0));
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                if ui.add(egui::Button::new(RichText::new("⏹  Stop").size(15.0)).min_size(egui::vec2(90.0, 30.0))).clicked() {
+                    let keys = self.recorder.take().unwrap().stop();
+                    m.events = recorded_to_events(&keys);
+                }
+            }
+        });
+        ui.add_space(6.0);
         let mut action: Option<(usize, i32)> = None; // (index, -1 up / +1 down / 0 delete)
         egui::ScrollArea::vertical().max_height(ui.available_height() - 80.0).show(ui, |ui| {
             egui::Grid::new("events").striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
@@ -738,13 +909,21 @@ impl Gui {
         ui.add_enabled_ui(p.lighting_on, |ui| {
             egui::Grid::new("light").spacing([14.0, 10.0]).show(ui, |ui| {
                 ui.label("Effect");
-                let cur = LIGHTING_MODES.get((p.lighting_mode as usize).wrapping_sub(1)).copied().unwrap_or("Custom");
-                egui::ComboBox::from_id_salt("mode").width(200.0).selected_text(cur).show_ui(ui, |ui| {
+                let cur = LIGHTING_MODES.get(p.lighting_mode as usize).map(|s| s.to_string()).unwrap_or(format!("Mode {}", p.lighting_mode));
+                egui::ComboBox::from_id_salt("mode").width(220.0).selected_text(cur).show_ui(ui, |ui| {
                     for (i, n) in LIGHTING_MODES.iter().enumerate() {
-                        ui.selectable_value(&mut p.lighting_mode, i as u8 + 1, *n);
+                        ui.selectable_value(&mut p.lighting_mode, i as u8, *n);
                     }
                 });
                 ui.end_row();
+                if p.lighting_mode == 10 {
+                    ui.label("");
+                    ui.label(
+                        RichText::new("Not offered by the E9PRO app for this mouse. It may show solid blue, or do nothing.")
+                            .color(Color32::from_rgb(230, 180, 80)),
+                    );
+                    ui.end_row();
+                }
                 ui.label("Brightness");
                 ui.add(egui::Slider::new(&mut p.lighting_brightness, 0..=3).show_value(false));
                 ui.end_row();
@@ -755,6 +934,11 @@ impl Gui {
         });
         ui.add_space(6.0);
         ui.checkbox(&mut p.lighting_off_while_moving, "Turn lighting off while the mouse is moving");
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("The mouse only has these built-in effects; the E9PRO app sends no color settings for it, so there's no custom solid color.")
+                .weak(),
+        );
     }
 
     fn sensor_tab(&mut self, ui: &mut egui::Ui) {
@@ -795,6 +979,34 @@ impl Gui {
 
 impl eframe::App for Gui {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.hwnd == 0 {
+            self.hwnd = win::find_window(0);
+            let _ = std::fs::write(store::root().join("gui.hwnd"), self.hwnd.to_string());
+        }
+        // Tray "Quit": save, stop switching, and really close.
+        if self.quit.load(Ordering::SeqCst) {
+            if self.dirty() {
+                self.save();
+            }
+            app::request_stop();
+            store::write_preview(None);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        // The X button hides to the tray instead of quitting.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray();
+            return;
+        }
+        let visible = win::is_visible(self.hwnd);
+        if visible != self.was_visible {
+            self.set_visible(visible);
+            self.was_visible = visible;
+            if visible && !app::is_running() {
+                start_switcher();
+            }
+        }
         self.poll_status();
         ctx.request_repaint_after(Duration::from_millis(800));
 
@@ -859,16 +1071,47 @@ impl eframe::App for Gui {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(r) = self.recorder.take() {
+            let _ = r.stop();
+        }
         if self.dirty() {
             self.save();
         }
+        self.visible_mutex = None;
+        store::write_preview(None);
     }
 }
 
 fn main() -> eframe::Result<()> {
+    let start_hidden = std::env::args().any(|a| a == "--tray");
+
+    // One copy at a time: a second launch just shows the first one's window.
+    let Some(_instance) = win::NamedMutex::acquire("Local\\E9Switch.GuiInstance") else {
+        if !start_hidden {
+            let hwnd = std::fs::read_to_string(store::root().join("gui.hwnd")).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            win::show(hwnd);
+        }
+        return Ok(());
+    };
+
+    let (rgba, w, h) = win::icon_rgba(64);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("E9Switch").with_inner_size([1060.0, 720.0]).with_min_inner_size([860.0, 560.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("E9Switch")
+            .with_icon(egui::IconData { rgba, width: w, height: h })
+            .with_visible(!start_hidden)
+            .with_inner_size([1060.0, 740.0])
+            .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
-    eframe::run_native("E9Switch", options, Box::new(|_cc| Ok(Box::new(Gui::new()))))
+    eframe::run_native(
+        "E9Switch",
+        options,
+        Box::new(|cc| {
+            let g = Gui::new(cc);
+            let _ = std::fs::create_dir_all(store::root());
+            let _ = std::fs::write(store::root().join("gui.hwnd"), g.hwnd.to_string());
+            Ok(Box::new(g))
+        }),
+    )
 }

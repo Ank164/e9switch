@@ -30,8 +30,8 @@ pub struct Macro {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub name: String,
-    /// Lower-case exe names that activate this profile. Empty = not linked to
-    /// a program.
+    /// Programs that activate this profile: a full path (matches that exact
+    /// file) or a bare exe name (matches it in any folder). Empty = not linked.
     pub exes: Vec<String>,
     /// Onboard slot to select before uploading (the vendor app uses 0..4).
     pub slot: u8,
@@ -150,8 +150,10 @@ impl Profile {
         writeln!(s, "# E9 Pro profile. Lines starting with # are comments.").unwrap();
         writeln!(s, "[profile]").unwrap();
         writeln!(s, "name = {}", self.name).unwrap();
-        writeln!(s, "# Comma-separated exe names. Leave empty for a profile not tied to a program.").unwrap();
-        writeln!(s, "exe = {}", self.exes.join(", ")).unwrap();
+        writeln!(s, "# One `exe =` line per program: a full path (that exact file) or just a name (any folder).").unwrap();
+        for e in &self.exes {
+            writeln!(s, "exe = {e}").unwrap();
+        }
         writeln!(s, "slot = {}", self.slot).unwrap();
         writeln!(s).unwrap();
         writeln!(s, "[dpi]").unwrap();
@@ -205,7 +207,10 @@ impl Profile {
         p.macros.clear();
         let mut section = String::new();
         for (ln, raw) in text.lines().enumerate() {
-            let line = raw.split('#').next().unwrap().trim();
+            // `exe =` values are paths, which may contain '#': no comment stripping.
+            let is_exe = section == "profile"
+                && raw.trim_start().strip_prefix("exe").is_some_and(|r| r.trim_start().starts_with('='));
+            let line = if is_exe { raw.trim() } else { raw.split('#').next().unwrap().trim() };
             if line.is_empty() {
                 continue;
             }
@@ -252,7 +257,13 @@ impl Profile {
             match (section.as_str(), k.as_str()) {
                 ("profile", "name") => p.name = v.to_string(),
                 ("profile", "exe") => {
-                    p.exes = v.split(',').map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect()
+                    if v.contains(['\\', '/']) {
+                        // A full path (may contain commas).
+                        p.exes.push(v.to_string());
+                    } else {
+                        // Bare names; older files list several separated by commas.
+                        p.exes.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+                    }
                 }
                 ("profile", "slot") => p.slot = num(v)? as u8,
                 ("dpi", "level") => p.dpi_level = num(v)? as u8,
@@ -318,7 +329,7 @@ mod tests {
     fn text_round_trip() {
         let mut p = Profile::default();
         p.name = "Test".into();
-        p.exes = vec!["game.exe".into()];
+        p.exes = vec!["game.exe".into(), r"D:\Games\My Game, Deluxe #2\Game.exe".into()];
         p.macros.insert(1, Macro {
             events: vec![
                 MacroEvent { release: false, kind: 3, code: 0x1E, delay_ms: 1000 },
@@ -327,5 +338,11 @@ mod tests {
         });
         let back = Profile::from_text(&p.to_text()).unwrap();
         assert_eq!(p, back);
+    }
+
+    #[test]
+    fn reads_old_comma_separated_exe_line() {
+        let p = Profile::from_text("[profile]\nname = X\nexe = a.exe, b.exe\n").unwrap();
+        assert_eq!(p.exes, vec!["a.exe", "b.exe"]);
     }
 }
